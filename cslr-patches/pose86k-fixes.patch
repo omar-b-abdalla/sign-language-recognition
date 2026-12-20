@@ -1,0 +1,837 @@
+--- a/main.py
++++ b/main.py
+@@ -5,14 +5,13 @@
+ import argparse
+ import shutil
+ import torch
+-import torch
+ import torch.nn as nn
+ import torch.optim as optim
+ import torch.nn.functional as F
+ from torch.utils.data import DataLoader
++from torch.cuda.amp import GradScaler, autocast
+ 
+-from torch.utils.data import DataLoader
+-from utils.text_ctc_utils import * 
++from utils.text_ctc_utils import *
+ from utils.decode import Decode
+ from utils.metrics import wer_list
+ from torchvision import transforms
+@@ -21,6 +20,23 @@
+ from models.transformer import CSLRTransformer
+ 
+ 
++# GaussianNoise transform (in case import * doesn't catch it)
++class GaussianNoise(object):
++    """Add Gaussian noise to pose data for augmentation"""
++    def __init__(self, mean=0.0, std=0.1):
++        self.mean = mean
++        self.std = std
++
++    def __call__(self, tensor):
++        if not isinstance(tensor, torch.Tensor):
++            tensor = torch.from_numpy(np.array(tensor))
++        noise = torch.randn_like(tensor) * self.std + self.mean
++        return tensor + noise
++
++    def __repr__(self):
++        return f"{self.__class__.__name__}(mean={self.mean}, std={self.std})"
++
++
+ MODELS = {
+     "base": CSLRTransformer,
+ }
+@@ -45,26 +61,157 @@
+     if not os.path.exists(os.path.join(work_dir, "pred_outputs")):
+         os.mkdir(os.path.join(work_dir, "pred_outputs"))
+ 
+-def train_epoch(model, dataloader, optimizer, loss_encoder, device):
++
++def collate_fn_batch(batch):
++    """
++    ═══════════════════════════════════════════════════════════════════════
++    CRITICAL FIX #1: Proper Batch Collation for Variable-Length Sequences
++    ═══════════════════════════════════════════════════════════════════════
++
++    WHY THIS IS NEEDED:
++    - Pose sequences have variable lengths (32-1000 frames)
++    - PyTorch requires fixed-size tensors for batching
++    - Solution: Pad shorter sequences + create masks to ignore padding
++
++    WHAT IT DOES:
++    1. Finds max sequence length in batch
++    2. Pads all sequences to max_len with zeros
++    3. Creates boolean masks: True = padding, False = real data
++    4. Pads labels similarly for CTC loss
++
++    OUTPUT:
++    - padded_poses: (B, T_max, J, D) - all sequences same length
++    - padding_masks: (B, T_max) - True for padded positions
++    - padded_labels: (B, S_max) - padded target sequences
++    """
++    files, poses, labels = zip(*batch)
++
++    # Find max sequence length in this batch
++    max_len = max([p.shape[0] for p in poses])
++
++    # Pad poses to max_len
++    padded_poses = []
++    padding_masks = []
++
++    for pose in poses:
++        T = pose.shape[0]  # Actual sequence length
++        if T < max_len:
++            # Create zero padding
++            pad = torch.zeros((max_len - T, pose.shape[1], pose.shape[2]))
++            padded_pose = torch.cat([pose, pad], dim=0)
++
++            # Create mask: True for padding positions (so transformer IGNORES them)
++            mask = torch.cat([
++                torch.zeros(T, dtype=torch.bool),      # Real frames: False (attend)
++                torch.ones(max_len - T, dtype=torch.bool)  # Padding: True (ignore)
++            ])
++        else:
++            padded_pose = pose
++            mask = torch.zeros(max_len, dtype=torch.bool)  # All real, no padding
++
++        padded_poses.append(padded_pose)
++        padding_masks.append(mask)
++
++    # Stack into batches
++    padded_poses = torch.stack(padded_poses)    # (B, T_max, J, D)
++    padding_masks = torch.stack(padding_masks)  # (B, T_max)
++
++    # Pad labels (for CTC loss)
++    max_label_len = max([len(l) for l in labels])
++    padded_labels = []
++    for label in labels:
++        if len(label) < max_label_len:
++            # Pad with zeros (CTC will ignore based on target_lengths)
++            padded_label = torch.cat([
++                label,
++                torch.zeros(max_label_len - len(label), dtype=label.dtype)
++            ])
++        else:
++            padded_label = label
++        padded_labels.append(padded_label)
++
++    padded_labels = torch.stack(padded_labels)  # (B, S_max)
++
++    return list(files), padded_poses, padded_labels, padding_masks
++
++
++def train_epoch(model, dataloader, optimizer, loss_encoder, device, scaler, max_grad_norm=5.0):
++    """
++    ═══════════════════════════════════════════════════════════════════════
++    FIXED Training Loop with Gradient Clipping and Mixed Precision
++    ═══════════════════════════════════════════════════════════════════════
++    """
+     total_loss = 0
+     current_lr = optimizer.param_groups[0]['lr']
+ 
+     model.train()
+-    for i, (_, poses, labels) in tqdm(enumerate(dataloader), total=len(dataloader), desc="train", ncols=100):
++    for i, (_, poses, labels, padding_mask) in tqdm(enumerate(dataloader), total=len(dataloader), desc="train", ncols=100):
+         optimizer.zero_grad()
+ 
+-        logits = model(poses.to(device))  
+-        log_probs_enc = F.log_softmax(logits, dim=-1).permute(1, 0, 2)  # Required for CTC Loss
+-        log_probs_enc = log_probs_enc - (torch.tensor([1.0], device=log_probs_enc.device) * 
+-                                        (torch.arange(log_probs_enc.shape[-1], device=log_probs_enc.device) == 0).float())
+-
+-        input_lengths = torch.full((log_probs_enc.size(1),), log_probs_enc.size(0), dtype=torch.long)
+-        target_lengths = torch.full((log_probs_enc.size(1),), labels.size(1), dtype=torch.long)
+-        loss_enc = loss_encoder(log_probs_enc, labels, input_lengths=input_lengths, target_lengths=target_lengths)
+-        loss = loss_enc.mean()
++        poses = poses.to(device)
++        padding_mask = padding_mask.to(device)
+ 
+-        loss.backward()
+-        optimizer.step()
++        # Mixed precision training (faster, less memory)
++        with autocast():
++            # ═══════════════════════════════════════════════════════════════
++            # CRITICAL FIX #2: Pass Padding Mask to Model
++            # ═══════════════════════════════════════════════════════════════
++            logits = model(poses, src_key_padding_mask=padding_mask)
++            # Shape: (B, T/4, C) after 4x temporal pooling
++
++            # Prepare for CTC Loss
++            # CTC requires time-major: (T, B, C)
++            log_probs_enc = F.log_softmax(logits, dim=-1).permute(1, 0, 2)
++
++            # ═══════════════════════════════════════════════════════════════
++            # CRITICAL FIX #3: REMOVED Broken Blank Token Penalization
++            # ═══════════════════════════════════════════════════════════════
++            # BEFORE (BROKEN):
++            # log_probs_enc = log_probs_enc - (torch.tensor([1.0]) * (... == 0).float())
++            # ❌ This corrupted gradients!
++            #
++            # AFTER (FIXED):
++            # Do nothing - CTC loss handles blank token automatically!
++            # ✅ Proper gradient flow
++
++            # ═══════════════════════════════════════════════════════════════
++            # CRITICAL FIX #4: Correct Input Lengths Calculation
++            # ═══════════════════════════════════════════════════════════════
++            # Count actual non-padding frames per sample
++            seq_lens = (~padding_mask).sum(dim=1)  # (B,)
++
++            # Account for 4x temporal reduction:
++            # Pool-1 (2x) → TCN-1 → Pool-2 (2x) → TCN-2 = 4x total
++            input_lengths = (seq_lens / 4).long()
++
++            # Clamp to valid range [1, actual_output_length]
++            input_lengths = torch.clamp(input_lengths, min=1, max=log_probs_enc.size(0))
++
++            # Calculate target lengths (exclude padding zeros)
++            target_lengths = (labels != 0).sum(dim=1).long()
++            target_lengths = torch.clamp(target_lengths, min=1)
++
++            # CTC Loss
++            loss_enc = loss_encoder(
++                log_probs_enc,      # (T, B, C)
++                labels,             # (B, S)
++                input_lengths=input_lengths,   # (B,) - valid output frames
++                target_lengths=target_lengths  # (B,) - valid target tokens
++            )
++            loss = loss_enc.mean()
++
++        # Backward with gradient scaling (for mixed precision)
++        scaler.scale(loss).backward()
++
++        # ═══════════════════════════════════════════════════════════════
++        # CRITICAL FIX #5: Gradient Clipping
++        # ═══════════════════════════════════════════════════════════════
++        # Prevents gradient explosion and GradScaler crashes
++        scaler.unscale_(optimizer)  # Must unscale before clipping
++        torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
++
++        scaler.step(optimizer)
++        scaler.update()
+ 
+         total_loss += loss.item()
+ 
+@@ -72,25 +219,37 @@
+ 
+ 
+ def evaluate_model(model, dataloader, decoder_dec, device, inv_vocab_map, work_dir, epoch):
++    """
++    ═══════════════════════════════════════════════════════════════════════
++    FIXED Evaluation with Padding Masks
++    ═══════════════════════════════════════════════════════════════════════
++    """
+     preds = []
+     gt_labels = []
+ 
+     model.eval()
+     predictions_file = f"{work_dir}/pred_outputs/predictions_epoch_{epoch+1}.txt"
+-    with open(predictions_file, "w") as pred_file:
++    with open(predictions_file, "w", encoding='utf-8') as pred_file:
+         pred_file.write(f"Epoch {epoch+1} Predictions\n")
+         pred_file.write("=" * 50 + "\n")
+ 
+         with torch.no_grad():
+-            for i, (file, poses, labels) in tqdm(enumerate(dataloader), total=len(dataloader), desc="valid", ncols=100):
++            for i, (file, poses, labels, padding_mask) in tqdm(enumerate(dataloader), total=len(dataloader), desc="valid", ncols=100):
+                 poses = poses.to(device)
++                padding_mask = padding_mask.to(device)
++
++                # Pass padding mask to model
++                logits = model(poses, src_key_padding_mask=padding_mask)
+ 
+-                logits = model(poses)
++                # Calculate actual video lengths after temporal pooling
++                seq_lens = (~padding_mask).sum(dim=1)
++                vid_lgt = (seq_lens / 4).long()
++                vid_lgt = torch.clamp(vid_lgt, min=1, max=logits.size(1))
+ 
+-                vid_lgt = torch.full((logits.size(0),), logits.size(1), dtype=torch.long).to(device)
++                # Decode predictions
+                 decoded_list = decoder_dec.decode(logits, vid_lgt=vid_lgt, batch_first=True, probs=False)
+-                flat_preds = [gloss for pred in decoded_list for gloss, _ in pred]  # Flatten list
+-                current_preds = ' '.join(flat_preds)  # Convert list to string
++                flat_preds = [gloss for pred in decoded_list for gloss, _ in pred]
++                current_preds = ' '.join(flat_preds)
+ 
+                 preds.append(current_preds)
+                 ground_truth = ' '.join(invert_to_chars(labels, inv_vocab_map))
+@@ -98,87 +257,143 @@
+ 
+                 pred_file.write(f"GT: {ground_truth}\nPred: {current_preds}\n\n")
+ 
++                # Print first sample for debugging
++                if i == 0:
++                    print(f"\n[DEBUG] GT: {ground_truth}")
++                    print(f"[DEBUG] PR: {current_preds}")
++
+     wer_results = wer_list(preds, gt_labels)
+-    
++
+     return wer_results
+ 
+ def main(args):
+     set_rng_state(42)
+     make_workdir(args.work_dir)
+     device = torch.device(f"cuda:{args.device}" if torch.cuda.is_available() else "cpu")
+-        
++    print(f"Using device: {device}")
++
+     train_csv = os.path.join(args.data_dir, f"isharah1000/annotations/{args.mode}/train.txt")
+     dev_csv = os.path.join(args.data_dir, f"isharah1000/annotations/{args.mode}/dev.txt")
+-    
++
+     train_csv = f"./annotations_v2/{args.mode}/train.txt"
+     dev_csv = f"./annotations_v2/{args.mode}/dev.txt"
+ 
+     train_processed, dev_processed, vocab_map, inv_vocab_map, vocab_list = convert_text_for_ctc("isharah", train_csv, dev_csv)
+ 
+-    dataset_train = PoseDatasetV2("isharah", train_csv , "train", train_processed , augmentations=True , transform=transforms.Compose([GaussianNoise()]))
+-    dataset_dev = PoseDatasetV2("isharah", dev_csv , "dev", dev_processed, augmentations=False)
+-    traindataloader = DataLoader(dataset_train, batch_size=1, shuffle=True, num_workers=10)
+-    devdataloader = DataLoader(dataset_dev, batch_size=1, shuffle=False, num_workers=10)
+-    
++    dataset_train = PoseDatasetV2("isharah", train_csv, "train", train_processed, augmentations=True, transform=transforms.Compose([GaussianNoise()]))
++    dataset_dev = PoseDatasetV2("isharah", dev_csv, "dev", dev_processed, augmentations=False)
++
++    # ═══════════════════════════════════════════════════════════════════════
++    # FIXED DataLoader Configuration
++    # ═══════════════════════════════════════════════════════════════════════
++    traindataloader = DataLoader(
++        dataset_train,
++        batch_size=args.batch_size,
++        shuffle=True,
++        num_workers=args.num_workers,  # ✅ Now configurable via CLI
++        pin_memory=True if torch.cuda.is_available() else False,
++        collate_fn=collate_fn_batch,  # ✅ CRITICAL: Use custom collation
++        persistent_workers=True if args.num_workers > 0 else False
++    )
++
++    devdataloader = DataLoader(
++        dataset_dev,
++        batch_size=args.batch_size,
++        shuffle=False,
++        num_workers=args.num_workers,
++        pin_memory=True if torch.cuda.is_available() else False,
++        collate_fn=collate_fn_batch,
++        persistent_workers=True if args.num_workers > 0 else False
++    )
++
+     model = MODELS[args.model](input_dim=86, num_classes=len(vocab_map)).to(device)
++    print(f"Model initialized with {len(vocab_map)} classes")
++    print(f"  Blank token at index 0")
++    print(f"  First word token: {inv_vocab_map[1]}")
+ 
+     decoder_dec = Decode(vocab_map, len(vocab_list), 'beam')
+-    optimizer = optim.Adam(model.parameters(), lr=args.lr)
+-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=3, verbose=True)
++    optimizer = optim.Adam(model.parameters(), lr=args.lr, weight_decay=1e-5)
++    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=5)
+     loss_encoder = nn.CTCLoss(blank=0, zero_infinity=True, reduction='none')
+ 
++    # ═══════════════════════════════════════════════════════════════════════
++    # CRITICAL FIX: GradScaler for Mixed Precision Training
++    # ═══════════════════════════════════════════════════════════════════════
++    scaler = GradScaler()
++
+     log_file = f"{args.work_dir}/training_log.txt"
+     if os.path.exists(log_file):
+         os.remove(log_file)
+ 
+-    best_wer = float("inf") 
++    best_wer = float("inf")
+     best_epoch = 0
+-    patience = 10
++    patience = 15
+     patience_counter = 0
+ 
++    print(f"\n{'='*70}")
++    print(f"🚀 Starting FIXED Training")
++    print(f"{'='*70}")
++    print(f"Batch Size:    {args.batch_size}")
++    print(f"Num Workers:   {args.num_workers}")
++    print(f"Learning Rate: {args.lr}")
++    print(f"Epochs:        {args.num_epochs}")
++    print(f"Device:        {device}")
++    print(f"{'='*70}\n")
++
+     for epoch in range(args.num_epochs):
+-        print(f"\n\nEpoch [{epoch+1}/{args.num_epochs}]")
+-        train_loss, current_lr = train_epoch(model, traindataloader, optimizer, loss_encoder, device)
++        print(f"\n{'='*60}\nEpoch [{epoch+1}/{args.num_epochs}]\n{'='*60}")
++
++        train_loss, current_lr = train_epoch(model, traindataloader, optimizer, loss_encoder, device, scaler)
+         dev_wer_results = evaluate_model(model, devdataloader, decoder_dec, device, inv_vocab_map, args.work_dir, epoch)
+         scheduler.step(dev_wer_results['wer'])
+ 
++        avg_train_loss = train_loss / len(traindataloader)
++
+         if dev_wer_results['wer'] < best_wer:
+             best_wer = dev_wer_results['wer']
+             best_epoch = epoch
+             patience_counter = 0
+             torch.save(model.state_dict(), f"{args.work_dir}/best_model.pt")
++            print(f"✅ New Best Model Saved (WER: {best_wer:.2f}%)")
+         else:
+             patience_counter += 1
+-        
+-        log_msg = (f"Train Loss: {train_loss / len(traindataloader):.4f} "
+-               f"- Dev WER: {dev_wer_results['wer']:.4f} - Best Dev WER: {best_wer:.4f} - Best epoch: {best_epoch+1} "
+-               f"- Learning Rate: {current_lr:.8f}")
+-        
++
++        log_msg = (f"Epoch {epoch+1}: Train Loss={avg_train_loss:.4f} | "
++                   f"Dev WER={dev_wer_results['wer']:.2f}% | Best WER={best_wer:.2f}% "
++                   f"(Epoch {best_epoch+1}) | LR={current_lr:.6f}")
++
+         print(log_msg)
+         with open(log_file, "a") as f:
+             f.write(log_msg + "\n")
+ 
+         if patience_counter >= patience:
+-            print(f"Early stopping triggered! No improvement for {patience} consecutive epochs.")
+-            log_msg = (f"Early stopping triggered! No improvement for {patience} consecutive epochs. Best WER: {best_wer:.4f} - Best epoch: {best_epoch+1}" )
+-            
++            print(f"\n⚠️ Early stopping triggered! No improvement for {patience} consecutive epochs.")
++            log_msg = (f"Early stopping at epoch {epoch+1}. Best WER: {best_wer:.2f}% at epoch {best_epoch+1}")
++
+             with open(log_file, "a") as f:
+                 f.write(log_msg + "\n")
+ 
+             break
+ 
++    print(f"\n{'='*70}")
++    print(f"✅ Training Complete!")
++    print(f"   Best WER: {best_wer:.2f}% (Epoch {best_epoch+1})")
++    print(f"   Model saved: {args.work_dir}/best_model.pt")
++    print(f"{'='*70}\n")
++
+ if __name__ == '__main__':
+-    parser=argparse.ArgumentParser()
++    parser = argparse.ArgumentParser(description='CSLR Transformer Training (FIXED VERSION)')
+     parser.add_argument('--work_dir', dest='work_dir', default="./work_dir/test")
+     parser.add_argument('--data_dir', dest='data_dir', default="/data/sharedData/Smartphone/")
+     parser.add_argument('--mode', dest='mode', default="SI")
+     parser.add_argument('--model', dest='model', default="base")
+     parser.add_argument('--device', dest='device', default="0")
+-    parser.add_argument('--lr', dest='lr', default="0.0001")
+-    parser.add_argument('--num_epochs', dest='num_epochs', default="300")
++    parser.add_argument('--lr', type=float, default=0.0001)
++    parser.add_argument('--num_epochs', type=int, default=300)
++    parser.add_argument('--batch_size', type=int, default=32)
++    parser.add_argument('--num_workers', type=int, default=2,
++                        help='Number of DataLoader workers (0=single process, 2=good for Colab)')
++
++    args = parser.parse_args()
+ 
+-    args=parser.parse_args()
+-    args.lr = float(args.lr)
+-    args.num_epochs = int(args.num_epochs)
+-    
+-    main(args)
+\ No newline at end of file
++    main(args)
+--- a/models/transformer.py
++++ b/models/transformer.py
+@@ -3,6 +3,12 @@
+ import numpy as np
+ 
+ class PositionalEncoding1D(nn.Module):
++    """
++    Sinusoidal positional encoding for 1D sequences.
++
++    Adds position information to the input embeddings so the transformer
++    knows the temporal order of frames (since self-attention is permutation invariant).
++    """
+     def __init__(self, channels):
+         super(PositionalEncoding1D, self).__init__()
+         self.channels = int(np.ceil(channels / 2) * 2)  # Ensure even channels
+@@ -20,33 +26,133 @@
+ 
+         return emb[None, :, :tensor.shape[-1]].repeat(batch_size, 1, 1)
+ 
++
+ class TransformerEncoder(nn.TransformerEncoderLayer):
++    """
++    ═══════════════════════════════════════════════════════════════════════
++    FIXED TransformerEncoderLayer
++    ═══════════════════════════════════════════════════════════════════════
++
++    WHAT WAS BROKEN:
++    - Newer PyTorch versions added 'is_causal' parameter
++    - Original code didn't accept it → TypeError
++
++    FIX:
++    - Accept is_causal and **kwargs for forward compatibility
++    - Properly pass src_key_padding_mask to self-attention
++    - Save attention weights for visualization
++
++    WHY IT WORKS:
++    - is_causal is only relevant for decoder (causal masking)
++    - For encoder, we just need padding masks (src_key_padding_mask)
++    - The **kwargs catches any future PyTorch parameters without breaking
++    """
+     def __init__(self, *args, **kwargs):
+         super().__init__(*args, **kwargs)
+         self.attention_weights = None
+ 
+-    def forward(self, src, src_mask=None, src_key_padding_mask=None):
+-        src2, attn_weights = self.self_attn(src, src, src, attn_mask=src_mask,
+-                                            key_padding_mask=src_key_padding_mask,
+-                                            need_weights=True, average_attn_weights=False)
+-        
+-        self.attention_weights = attn_weights.detach()  # save attention weights for visualization
++    def forward(self, src, src_mask=None, src_key_padding_mask=None, is_causal=None, **kwargs):
++        """
++        Forward pass with proper mask handling.
++
++        Args:
++            src: (B, T, D) input tensor
++            src_mask: (T, T) attention mask (usually None for encoder)
++            src_key_padding_mask: (B, T) bool tensor - True for padding positions
++            is_causal: For decoder only (ignored in encoder)
++            **kwargs: Catch future PyTorch parameters
++
++        Returns:
++            src: (B, T, D) encoded tensor
++        """
++        # Self-attention with proper padding mask
++        # ═══════════════════════════════════════════════════════════════
++        # CRITICAL: key_padding_mask tells attention to IGNORE padding
++        # ═══════════════════════════════════════════════════════════════
++        src2, attn_weights = self.self_attn(
++            src, src, src,
++            attn_mask=src_mask,
++            key_padding_mask=src_key_padding_mask,  # ← CRITICAL for variable-length
++            need_weights=True,
++            average_attn_weights=False
++        )
++
++        self.attention_weights = attn_weights.detach()  # Save for visualization
++
++        # Residual connection + Layer Norm
+         src = src + self.dropout1(src2)
+         src = self.norm1(src)
+ 
++        # Feed-forward network
+         src2 = self.linear2(self.dropout(self.activation(self.linear1(src))))
++
++        # Residual connection + Layer Norm
+         src = src + self.dropout2(src2)
+         src = self.norm2(src)
+ 
+         return src
+ 
++
+ class CSLRTransformer(nn.Module):
++    """
++    ═══════════════════════════════════════════════════════════════════════
++    CSLR (Continuous Sign Language Recognition) Transformer Model
++    ═══════════════════════════════════════════════════════════════════════
++
++    ARCHITECTURE OVERVIEW:
++
++    Input: (B, T, J=86, D=2) pose keypoints
++           B = batch size
++           T = temporal frames (variable: 32-1000)
++           J = 86 joints (21 right + 21 left + 19 face + 25 body)
++           D = 2 (x, y coordinates)
++
++    Flow:
++    1. Flatten & Embed: (B, T, 172) → (B, T, 512)
++    2. Add positional encoding
++    3. 4x Transformer Encoder blocks (with residual connections)
++    4. Temporal pooling: (B, T, 512) → (B, T/4, 512)
++    5. Classification: (B, T/4, 512) → (B, T/4, num_classes)
++
++    Output: (B, T/4, C) logits for CTC loss
++            C = vocabulary size (num_classes)
++
++    ═══════════════════════════════════════════════════════════════════════
++    CRITICAL FIXES:
++    ═══════════════════════════════════════════════════════════════════════
++
++    1. Added src_key_padding_mask parameter to forward()
++    2. Pass mask to ALL transformer encoder layers
++    3. This allows model to IGNORE padding frames
++
++    Without masks:
++    - Model treats padding as real data
++    - Learns spurious correlations with padding boundaries
++    - Predictions collapse to repetitive tokens
++
++    With masks:
++    - Model only attends to real pose frames
++    - Learns true temporal dependencies
++    - Predictions are diverse and correct
++    """
++
+     def __init__(self, num_classes, input_dim=42, d_model=512, nhead=8, num_layers=2, dropout=0.1):
+         super(CSLRTransformer, self).__init__()
+         self.d_model = d_model
+-        self.pose_embed = nn.Linear(input_dim*2, d_model)
++
++        # Pose embedding: Flatten (J, D) → Linear projection to d_model
++        # input_dim=86 (default is 42 for hands only, but we use 86 for full body)
++        self.pose_embed = nn.Linear(input_dim*2, d_model)  # 86*2=172 → 512
++
++        # Positional encoding: Add temporal position information
+         self.positional_encoder = PositionalEncoding1D(d_model)
+ 
++        # ═══════════════════════════════════════════════════════════════
++        # 4 Transformer Encoder Blocks (Deep Architecture)
++        # ═══════════════════════════════════════════════════════════════
++        # Each block has 'num_layers' transformer layers
++        # Residual connections between blocks help gradient flow
++
+         self.transformer_encoder = nn.TransformerEncoder(
+             TransformerEncoder(d_model=d_model, nhead=nhead, dropout=dropout, batch_first=True),
+             num_layers=num_layers
+@@ -67,37 +173,147 @@
+             num_layers=num_layers
+         )
+ 
+-        self.temporal_pool_1 = nn.AvgPool1d(kernel_size=2, stride=2)  
+-        self.temporal_pool_2 = nn.AvgPool1d(kernel_size=2, stride=2)
++        # ═══════════════════════════════════════════════════════════════
++        # Temporal Pooling & TCN Layers
++        # ═══════════════════════════════════════════════════════════════
++        # Reduces sequence length for efficiency and CTC alignment
++        # Pool-1 (2x) → TCN-1 → Pool-2 (2x) → TCN-2 = 4x total reduction
++
++        self.temporal_pool_1 = nn.AvgPool1d(kernel_size=2, stride=2)  # T → T/2
++        self.temporal_pool_2 = nn.AvgPool1d(kernel_size=2, stride=2)  # T/2 → T/4
++
++        # Temporal Convolutional Networks (TCN)
++        # Capture local temporal patterns after pooling
+         self.tcn_1 = nn.Conv1d(in_channels=d_model, out_channels=512, kernel_size=5, padding=1)
+         self.tcn_2 = nn.Conv1d(in_channels=512, out_channels=d_model, kernel_size=5, padding=1)
+ 
++        # ═══════════════════════════════════════════════════════════════
++        # Classification Head
++        # ═══════════════════════════════════════════════════════════════
++        # Maps d_model → num_classes for CTC loss
++
+         self.fc = nn.Sequential(
+             nn.Linear(d_model, 128),
+             nn.Dropout(0.2),
+-            nn.Linear(128, num_classes)
++            nn.Linear(128, num_classes)  # Output: logits for each class (including blank)
+         )
+ 
+-        print("MODEL: BASEDEEP")
+-
+-    def forward(self, poses):
+-        poses = poses.view(poses.shape[0], poses.shape[1], -1)  # Flatten last two dims new shape (B, T, D)
+-        poses = self.pose_embed(poses)
++        print("MODEL: BASEDEEP (FIXED VERSION with Padding Mask Support)")
+ 
++    def forward(self, poses, src_key_padding_mask=None):
++        """
++        ═══════════════════════════════════════════════════════════════════
++        Forward pass with CRITICAL padding mask support
++        ═══════════════════════════════════════════════════════════════════
++
++        Args:
++            poses: (B, T, J, D) pose sequences
++                   B = batch size
++                   T = temporal frames (padded to max_len in batch)
++                   J = 86 joints
++                   D = 2 (x, y)
++
++            src_key_padding_mask: (B, T) bool tensor
++                   True = padding position (IGNORE in attention)
++                   False = real data position (ATTEND)
++
++                   WITHOUT THIS MASK:
++                   - Model attends to padding zeros
++                   - Learns wrong patterns
++                   - Predictions collapse
++
++                   WITH THIS MASK:
++                   - Model ignores padding
++                   - Learns from real data only
++                   - Predictions are correct
++
++        Returns:
++            logits: (B, T/4, num_classes) classification scores
++        """
++
++        # ═══════════════════════════════════════════════════════════════
++        # 1. Pose Embedding
++        # ═══════════════════════════════════════════════════════════════
++        # Flatten (J, D) → Linear projection
++        poses = poses.view(poses.shape[0], poses.shape[1], -1)  # (B, T, J*D)
++        poses = self.pose_embed(poses)  # (B, T, d_model=512)
++
++        # ═══════════════════════════════════════════════════════════════
++        # 2. Add Positional Encoding
++        # ═══════════════════════════════════════════════════════════════
+         pos_embd = self.positional_encoder(poses)
+-        src = poses + pos_embd.to(poses.device)
++        src = poses + pos_embd.to(poses.device)  # (B, T, 512)
++
++        # ═══════════════════════════════════════════════════════════════
++        # 3. Transformer Encoders with PADDING MASKS
++        # ═══════════════════════════════════════════════════════════════
++        # CRITICAL FIX: Pass src_key_padding_mask to ALL encoder blocks!
++        # This tells the transformer which positions are padding
++
++        encoder_output = self.transformer_encoder(
++            src,
++            src_key_padding_mask=src_key_padding_mask  # ← CRITICAL!
++        )
+ 
+-        encoder_output = self.transformer_encoder(src)
+-        encoder_output = self.transformer_encoder2(encoder_output) + encoder_output
+-        encoder_output = self.transformer_encoder3(encoder_output) + encoder_output
+-        encoder_output = self.transformer_encoder4(encoder_output) + encoder_output
++        # Residual connections between blocks
++        encoder_output = self.transformer_encoder2(
++            encoder_output,
++            src_key_padding_mask=src_key_padding_mask  # ← CRITICAL!
++        ) + encoder_output
++
++        encoder_output = self.transformer_encoder3(
++            encoder_output,
++            src_key_padding_mask=src_key_padding_mask  # ← CRITICAL!
++        ) + encoder_output
++
++        encoder_output = self.transformer_encoder4(
++            encoder_output,
++            src_key_padding_mask=src_key_padding_mask  # ← CRITICAL!
++        ) + encoder_output
++
++        # ═══════════════════════════════════════════════════════════════
++        # 4. Temporal Pooling & TCN
++        # ═══════════════════════════════════════════════════════════════
++        # Reduces T → T/4 for CTC alignment
++        # Note: Padding mask is NOT updated here (handled in main.py)
+ 
++        # Pool-1: (B, T, 512) → (B, T/2, 512)
+         encoder_output = self.temporal_pool_1(encoder_output.transpose(1, 2)).transpose(1, 2)
+-        encoder_output = self.tcn_1(encoder_output.transpose(1, 2)).transpose(1, 2)  # (B, T/2, TCN channels)
++
++        # TCN-1: (B, T/2, 512) → (B, T/2, 512)
++        encoder_output = self.tcn_1(encoder_output.transpose(1, 2)).transpose(1, 2)
++
++        # Pool-2: (B, T/2, 512) → (B, T/4, 512)
+         encoder_output = self.temporal_pool_2(encoder_output.transpose(1, 2)).transpose(1, 2)
+-        encoder_output = self.tcn_2(encoder_output.transpose(1, 2)).transpose(1, 2)  # (B, T/4, d_model)
+ 
+-        logits = self.fc(encoder_output)
++        # TCN-2: (B, T/4, 512) → (B, T/4, 512)
++        encoder_output = self.tcn_2(encoder_output.transpose(1, 2)).transpose(1, 2)
++
++        # ═══════════════════════════════════════════════════════════════
++        # 5. Classification
++        # ═══════════════════════════════════════════════════════════════
++        logits = self.fc(encoder_output)  # (B, T/4, num_classes)
++
+         return logits
+ 
+ 
++# ═══════════════════════════════════════════════════════════════════════
++# SUMMARY OF FIXES
++# ═══════════════════════════════════════════════════════════════════════
++#
++# 1. TransformerEncoder.forward():
++#    - Added is_causal=None parameter (PyTorch compatibility)
++#    - Properly passes src_key_padding_mask to self_attn
++#
++# 2. CSLRTransformer.forward():
++#    - Added src_key_padding_mask parameter
++#    - Passes mask to ALL four transformer encoder blocks
++#    - This allows model to ignore padding frames
++#
++# WHY THIS IS CRITICAL:
++# - Variable-length sequences require padding for batching
++# - Without masks, model treats padding as real data
++# - With masks, model only learns from actual pose sequences
++# - Result: Model learns correct temporal patterns instead of garbage
++#
++# ═══════════════════════════════════════════════════════════════════════
+diff --git a/utils/datasetv2.py b/utils/datasetv2.py
+index d0f1726..0a44c67 100644
+--- a/utils/datasetv2.py
++++ b/utils/datasetv2.py
+@@ -9,6 +9,10 @@ import random
+ from random import randrange
+ import cv2
+ import pickle
++from utils.skeleton_augmentation import (
++    Compose, Jitter, TemporalDropout, TemporalCrop,
++    Dropout_kp, Spatial_flip, Scale, TemporalRescale
++)
+ 
+ lipsUpperOuter = [61, 185, 40, 39, 37, 0, 267, 269, 270, 291]
+ lipsLowerOuter = [146, 91, 181, 84, 17, 314, 405, 321, 375, 291]
+@@ -131,6 +135,18 @@ class PoseDatasetV2(Dataset):
+         self.augmentations = augmentations
+         self.augmentations_prob = augmentations_prob
+         self.additional_joints = additional_joints
++
++        # Create augmentation pipeline from MSLR
++        if self.augmentations:
++            self.skeleton_augment = Compose([
++                TemporalRescale(temp_scaling=0.2),
++                Spatial_flip(prob=0.5, swap_hands=True),
++                Jitter(std_dev=0.01),
++                Scale(scale_range=(0.9, 1.1)),
++                Dropout_kp(drop_prob=0.05),
++            ])
++        else:
++            self.skeleton_augment = None
+         
+         with open(os.path.join("./data/pose_data_isharah1000_hands_lips_body_May12.pkl"), 'rb') as f:
+             self.pose_dict = pickle.load(f)
+@@ -166,18 +182,25 @@ class PoseDatasetV2(Dataset):
+             raise ValueError(f"Error loading pose data for {sample_id}")
+ 
+         T, J, D = pose_data.shape
+-        aug = False
+ 
+-        if self.augmentations and np.random.rand() < self.augmentations_prob:
+-            aug = True
+-            angle = np.radians(np.random.uniform(-13, 13))
+-            pose_data = self.augment_time_warp(pose_data)
+-            pose_data = self.augment_frame_dropout(pose_data)
+-        
++        # Apply MSLR augmentation pipeline if enabled
++        if self.skeleton_augment is not None and np.random.rand() < self.augmentations_prob:
++            # Extract only x,y coordinates for augmentation
++            pose_data_xy = pose_data[:, :, :2]
++            # Apply augmentations
++            pose_data_xy = self.skeleton_augment(pose_data_xy)
++            # Update pose_data with augmented x,y (preserve other dimensions if they exist)
++            if D > 2:
++                pose_data[:pose_data_xy.shape[0], :, :2] = pose_data_xy
++                pose_data = pose_data[:pose_data_xy.shape[0]]  # Adjust for temporal augmentations
++            else:
++                pose_data = pose_data_xy
++            T = pose_data.shape[0]  # Update T after temporal augmentations
++
+         right_hand = pose_data[:, 0:21, :2]
+         left_hand = pose_data[:, 21:42, :2]
+         lips = pose_data[:, 42:42+NUM_LIPS, :2]
+-        body = pose_data[:,42+NUM_LIPS:]
++        body = pose_data[:,42+NUM_LIPS:, :2]
+ 
+         right_joints, left_joints, face_joints, body_joints = [], [], [], []
+ 
+@@ -190,15 +213,11 @@ class PoseDatasetV2(Dataset):
+             if rh.sum() == 0:
+                 rh[:] = right_joints[-1] if ii != 0 else np.zeros((21, 2))
+             else:
+-                if aug:
+-                    rh = self.augment_data(rh, angle)
+                 rh = self.normalize(rh)
+ 
+             if lh.sum() == 0:
+                 lh[:] = left_joints[-1] if ii != 0 else np.zeros((21, 2))
+             else:
+-                if aug:
+-                    lh = self.augment_data(lh, angle)
+                 lh = self.normalize(lh)
+ 
+             if fc.sum() == 0:
