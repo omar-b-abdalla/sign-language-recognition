@@ -2,6 +2,8 @@
 
 ICS 471 (Deep Learning) group project, KFUPM, fall 2025 (term 251). This repository holds Omar Abdalla's part of the work.
 
+The course's project description is in [`docs/project-handout.pdf`](docs/project-handout.pdf).
+
 The task: given the body, hand, face and lip keypoints of a person signing (86 points per frame), write out the Saudi Sign Language sentence they signed. The data is the [Isharah](https://arxiv.org/abs/2506.03615) dataset, about 14,000 videos of 1,000 sentences by 18 signers, evaluated signer-independently: the test signers never appear in training. The score is word error rate (WER), lower is better.
 
 There are two parts.
